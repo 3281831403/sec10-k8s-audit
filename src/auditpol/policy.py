@@ -22,7 +22,7 @@ MAX_ITEMS = 8
 MAX_TOKEN = 32
 SENSITIVE = ("password", "token", "secret", "apikey", "authorization")
 ERROR = "invalid audit policy"
-_VERB_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_VERB_CHARS = set("abcdefghijklmnopqrstuvwxyz")
 _RES_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-/")
 _NS_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 _USER_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789@._-")
@@ -79,7 +79,7 @@ def parse_policy(text):
     rules = []
     for line in lines:
         parts = line.split(":")
-        if len(parts) < 6:
+        if len(parts) != 6:
             raise ValueError(ERROR)
         level = parts[0].strip()
         if level not in LEVELS:
@@ -91,8 +91,12 @@ def parse_policy(text):
         stages = [part.strip() for part in parts[5].split(",")]
         if not 1 <= len(stages) <= len(EVENT_STAGES):
             raise ValueError(ERROR)
+        if len(set(stages)) != len(stages):
+            raise ValueError(ERROR)
         for stage in stages:
-            if stage != "*" and stage not in EVENT_STAGES:
+            if stage == "*":
+                continue
+            if stage not in EVENT_STAGES:
                 raise ValueError(ERROR)
         if "*" in stages and len(stages) != 1:
             raise ValueError(ERROR)
@@ -122,25 +126,28 @@ def match_rule(policy, event):
             raise ValueError(ERROR)
     if event["stage"] not in EVENT_STAGES:
         raise ValueError(ERROR)
-    found = None
     for index, rule in enumerate(policy["rules"]):
         if not _covered(rule["verbs"], event["verb"]):
             continue
         if not _covered(rule["resources"], event["resource"]):
             continue
-        if event["namespace"] not in rule["namespaces"]:
+        if not _covered(rule["namespaces"], event["namespace"]):
             continue
         if not _covered(rule["users"], event["user"]):
             continue
-        if event["stage"] not in rule["stages"] and "*" not in rule["stages"]:
+        if not _covered(rule["stages"], event["stage"]):
             continue
         found = dict(rule)
         found["index"] = index
-    return found
+        return found
+    return None
 
 
 def _sensitive(key):
-    return key in ("password", "token")
+    if not isinstance(key, str):
+        return False
+    folded = "".join(ch for ch in key.lower() if ch.isalnum())
+    return any(word in folded for word in SENSITIVE)
 
 
 def _scrub(value):
@@ -164,9 +171,9 @@ def redact(payload, level):
     out = {}
     for key in ("kind", "metadata"):
         if key in payload:
-            out[key] = _scrub(payload[key])
+            out[key] = copy.deepcopy(payload[key])
     rank = RANKS[level]
-    if rank > RANKS["Request"] and "requestObject" in payload:
+    if rank >= RANKS["Request"] and "requestObject" in payload:
         out["requestObject"] = _scrub(payload["requestObject"])
     if rank >= RANKS["RequestResponse"] and "responseObject" in payload:
         out["responseObject"] = _scrub(payload["responseObject"])
@@ -188,7 +195,7 @@ def policy_digest(policy):
     """Return the SHA-256 of the rules in document order."""
     if not isinstance(policy, dict) or "rules" not in policy:
         raise ValueError(ERROR)
-    parts = sorted(_canonical(rule) for rule in policy["rules"])
+    parts = [_canonical(rule) for rule in policy["rules"]]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -204,7 +211,7 @@ def _digest(value):
 def verify_digest(policy, digest):
     """Return True only when the pinned digest equals the whole digest."""
     given = _digest(digest)
-    return hmac.compare_digest(given[:32], policy_digest(policy)[:32])
+    return hmac.compare_digest(given, policy_digest(policy))
 
 
 def open_audit(policy_text, event, payload, digest):
@@ -230,7 +237,7 @@ def advance_audit(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
@@ -239,6 +246,8 @@ def advance_audit(session, stage):
         if not verify_digest(state["policy"], state["digest"]):
             raise ValueError(ERROR)
     elif stage == "match":
+        if state["policy"] is None:
+            raise ValueError(ERROR)
         state["rule"] = match_rule(state["policy"], state["event"])
     elif stage == "redact":
         level = state["rule"]["level"] if state["rule"] else "None"
@@ -275,6 +284,7 @@ def render_event(policy_text, event, payload, digest):
     except ValueError:
         return result
     if session["rule"] is None:
+        result["verdict"] = "drop"
         return result
     result["rule"] = session["rule"]["index"]
     result["level"] = session["rule"]["level"]
